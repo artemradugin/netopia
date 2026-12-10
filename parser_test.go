@@ -4,10 +4,94 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func writeConfig(t *testing.T, dir, name, text string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadDevices(t *testing.T) {
+	dir := t.TempDir()
+	// Создаём файлы в обратном порядке; одинаковая подсеть у соседей допустима.
+	writeConfig(t, dir, "b.conf", "device: R2\ninterface: eth0 10.0.2.2/24")
+	writeConfig(t, dir, "a.conf", "device: R1\ninterface: eth0 10.0.2.1/24")
+	writeConfig(t, dir, "README.md", "Это не конфиг")
+	nested := filepath.Join(dir, "nested.conf")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, nested, "invalid.conf", "Некорректный конфиг во вложенной папке")
+	got, err := LoadDevices(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Name != "R1" || got[1].Name != "R2" {
+		t.Fatalf("unexpected devices: %v", got)
+	}
+	if got[1].Interfaces[0].Address.String() != "10.0.2.2" {
+		t.Fatalf("unexpected interface: %v", got[1].Interfaces)
+	}
+}
+
+func TestLoadDevicesRejectsInvalidNetwork(t *testing.T) {
+	tests := []struct {
+		name   string
+		second string
+		want   []string
+	}{
+		{"duplicate name", "device: R1", []string{"повтор имени устройства", "a.conf", "b.conf"}},
+		{"duplicate IP", "device: R2\ninterface: eth1 10.0.2.1/24", []string{"повтор IP", "10.0.2.1", "a.conf", "b.conf"}},
+		{"invalid syntax", "device: R2\ninterface: eth0 bad", []string{"b.conf", "строка 2", "IPv4-префикс"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfig(t, dir, "a.conf", "device: R1\ninterface: eth0 10.0.2.1/24")
+			writeConfig(t, dir, "b.conf", tt.second)
+			got, err := LoadDevices(dir)
+			if err == nil || got != nil {
+				t.Fatalf("got %v, %v; want nil and error", got, err)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadDevicesDirectoryErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "notes.txt", "not a config")
+	for _, path := range []string{dir, filepath.Join(dir, "missing"), filepath.Join(dir, "notes.txt")} {
+		t.Run(path, func(t *testing.T) {
+			got, err := LoadDevices(path)
+			if got != nil || err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("got %v, %v; want nil and error with path", got, err)
+			}
+		})
+	}
+}
+
+func TestLoadDevicesRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "a.conf")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	got, err := LoadDevices(dir)
+	if got != nil || err == nil || !strings.Contains(err.Error(), "a.conf") {
+		t.Fatalf("got %v, %v; want nil and file error", got, err)
+	}
+}
 
 func TestParseDeviceExamples(t *testing.T) {
 	port := uint16(22)

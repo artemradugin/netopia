@@ -5,9 +5,67 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+// LoadDevices читает обычные файлы .conf непосредственно из dir, по имени.
+// При любой ошибке частично загруженная сеть не возвращается.
+func LoadDevices(dir string) ([]*Device, error) {
+	entries, err := os.ReadDir(dir) // ReadDir возвращает записи, отсортированные по имени.
+	if err != nil {
+		return nil, fmt.Errorf("директория %q: %w", dir, err)
+	}
+	var devices []*Device
+	names := make(map[string]string)
+	addresses := make(map[netip.Addr]string)
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".conf" {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if !entry.Type().IsRegular() {
+			return nil, fmt.Errorf("%s: ожидается обычный файл конфигурации", path)
+		}
+		device, err := loadDeviceFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if previous, exists := names[device.Name]; exists {
+			return nil, fmt.Errorf("%s: повтор имени устройства %q, уже объявленного в %s", path, device.Name, previous)
+		}
+		names[device.Name] = path
+		for _, iface := range device.Interfaces {
+			if previous, exists := addresses[iface.Address]; exists {
+				return nil, fmt.Errorf("%s: повтор IP интерфейса %s, уже объявленного в %s", path, iface.Address, previous)
+			}
+			addresses[iface.Address] = path
+		}
+		devices = append(devices, device)
+	}
+	if len(devices) == 0 {
+		return nil, fmt.Errorf("директория %q: нет файлов .conf", dir)
+	}
+	return devices, nil
+}
+
+func loadDeviceFile(path string) (*Device, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	device, parseErr := ParseDevice(file)
+	closeErr := file.Close()
+	if parseErr != nil {
+		return nil, fmt.Errorf("%s: %w", path, parseErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("закрытие %s: %w", path, closeErr)
+	}
+	return device, nil
+}
 
 // ParseDevice читает конфиг одного устройства. При ошибке частичный результат не возвращается.
 // Имя файла добавляет вызывающий код: парсер работает с любым источником текста.
